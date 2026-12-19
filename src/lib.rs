@@ -10,7 +10,7 @@ use winnow::prelude::*;
 use winnow::token::literal;
 use winnow::Bytes;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 
 use hashbrown::{HashMap, HashSet};
 
@@ -816,12 +816,27 @@ pub fn to_parquet(binfile: &mut File, parquet: &mut File) -> Result<HeaderPacket
 /// bindir.convert_all()
 /// ```
 ///
+/// ### Placement
+///
+/// Each file covers the ticks from its placement to the next file's.  Every
+/// readout board stamps its packets with its own clock, and a board can run
+/// whole seconds off the others (MEC 2018 to 2022), so one header cannot place
+/// a file.  A file named for a unix second is placed by the headers that agree
+/// with its name: those in its first `PLACEMENT_BYTES` within `NAME_WINDOW_TICKS`
+/// of the name (plus `clock_offset_s`), and of those the first within
+/// `AGREE_TICKS` of their median.  On a night whose boards all agree that is
+/// the file's first header.  A file with no such header is left out and listed
+/// in `unplaced`; a file not named for a unix second is placed by its first
+/// header.
+///
 /// ### Parameters
-/// `binney.BinDirectory(bindir: pathlib.Path | str, parquet_dir: pathlib.Path | str, /, *, progress: bool = False) -> BinDirectory`
+/// `binney.BinDirectory(bindir: pathlib.Path | str, parquet_dir: pathlib.Path | str, /, *, progress: bool = False, clock_offset_s: int = 0) -> BinDirectory`
 /// - `bindir: pathlib.Path | str` A folder full of gen2 format `.bin` files
 /// - `parquet_dir: pathlib.Path | str`
 /// - `progress: bool` Show a progress bar during large conversions (`binney.BinDirectory.convert_all`
 //     and `binney.BinDirectory.convert_timeranges`)
+/// - `clock_offset_s: int` The whole array's clock minus the file names, in
+///   seconds (-1048576 on two MEC nights of June 2018)
 #[pyclass(frozen, subclass)]
 pub struct BinDirectory {
     files: Vec<(PathBuf, TimestampRange)>,
@@ -830,6 +845,92 @@ pub struct BinDirectory {
         Arc<Mutex<HashMap<(TimestampRange, usize), PathBuf>>>,
     ),
     progress: bool,
+    unplaced: Vec<(PathBuf, i64)>,
+}
+
+/// Readout ticks per second (gen2 header stamps are 0.5 ms ticks)
+const TICKS_PER_SECOND: i64 = 2000;
+
+/// Where a file's headers may start relative to the second it is named for:
+/// the readout cuts files on its clock at a phase, fixed within a recording
+/// run, between -0.8 and +1.0 s (MEC 2018 to 2023)
+const NAME_WINDOW_TICKS: (i64, i64) = (-TICKS_PER_SECOND, 3 * TICKS_PER_SECOND / 2);
+
+/// Headers this close to the median of those near the name come from boards
+/// that agree with each other; boards that disagree do so by whole seconds
+const AGREE_TICKS: i64 = TICKS_PER_SECOND / 2;
+
+/// Bytes read from each end of a file to place it, at least 20 headers on MEC
+const PLACEMENT_BYTES: u64 = 16 * 1024;
+
+/// The header time stamps in `buf`, in file order.  `buf` must start on a packet.
+fn header_stamps(buf: &[u8]) -> Vec<i64> {
+    buf.chunks_exact(8)
+        .filter_map(|p| parse_header(&mut stream(p)).ok())
+        .map(|h| h.timestamp)
+        .collect()
+}
+
+/// The tick at which the second a file is named for begins on a clock
+/// `clock_offset_s` from the names, counted like the readout's from 00:00 UTC
+/// on January 1 of the name's year.  None for a file not named for a unix second.
+fn name_tick(path: &std::path::Path, clock_offset_s: i64) -> Option<i64> {
+    let unix: i64 = path.file_stem()?.to_str()?.parse().ok()?;
+    let year = DateTime::from_timestamp(unix, 0)?.year();
+    let year_start = NaiveDate::from_ymd_opt(year, 1, 1)?.and_hms_opt(0, 0, 0)?.and_utc();
+    Some((unix + clock_offset_s - year_start.timestamp()) * TICKS_PER_SECOND)
+}
+
+/// Of the `stamps` inside `window`, those within `AGREE_TICKS` of their median;
+/// the first of them in file order, or the last when `last` is set.
+fn agreeing_stamp(stamps: &[i64], window: (i64, i64), last: bool) -> Option<i64> {
+    let near: Vec<i64> = stamps
+        .iter()
+        .copied()
+        .filter(|s| (window.0..window.1).contains(s))
+        .collect();
+    let mut sorted = near.clone();
+    sorted.sort_unstable();
+    let median = *sorted.get(sorted.len() / 2)?;
+    let mut agreeing = near.into_iter().filter(|s| (s - median).abs() <= AGREE_TICKS);
+    if last {
+        agreeing.last()
+    } else {
+        agreeing.next()
+    }
+}
+
+/// A `.bin` file with its first header's stamp and its placement (see
+/// `BinDirectory`), or None for a file that is empty or not whole packets
+fn place_file(
+    path: PathBuf,
+    clock_offset_s: i64,
+) -> Result<Option<(PathBuf, i64, Option<i64>)>, BinneyError> {
+    let len = std::fs::metadata(&path)?.len();
+    // TODO: Should we error if we find a .bin that is empty or not a multiple of 8?
+    if len < 8 || len % 8 != 0 {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(PLACEMENT_BYTES as usize);
+    File::open(&path)?.take(PLACEMENT_BYTES).read_to_end(&mut buf)?;
+    // A file must start with a header
+    let first = parse_header(&mut stream(&buf[..8]))?.timestamp;
+    let stamps = header_stamps(&buf);
+    let placement = match name_tick(&path, clock_offset_s) {
+        Some(t) => agreeing_stamp(&stamps, (t + NAME_WINDOW_TICKS.0, t + NAME_WINDOW_TICKS.1), false),
+        None => Some(first),
+    };
+    Ok(Some((path, first, placement)))
+}
+
+/// The header stamps in the last `PLACEMENT_BYTES` of a file
+fn end_stamps(path: &PathBuf) -> Result<Vec<i64>, BinneyError> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(PLACEMENT_BYTES)))?;
+    let mut buf = Vec::with_capacity(PLACEMENT_BYTES as usize);
+    file.take(PLACEMENT_BYTES).read_to_end(&mut buf)?;
+    Ok(header_stamps(&buf))
 }
 
 impl BinDirectory {
@@ -886,114 +987,97 @@ impl BinDirectory {
     /// Construct a new `BinDirectory` instance from a bindirectory and a parquet cache directory
     /// Optionally enable a progressbar during conversions
     #[new]
-    #[pyo3(signature = (bindir, parquet_dir, /, *, progress=false))]
+    #[pyo3(signature = (bindir, parquet_dir, /, *, progress=false, clock_offset_s=0))]
     pub fn new(
         bindir: std::path::PathBuf,
         parquet_dir: std::path::PathBuf,
         progress: bool,
+        clock_offset_s: i64,
     ) -> Result<BinDirectory, BinneyError> {
-        if bindir.is_dir() && !parquet_dir.is_file() {
-            if !parquet_dir.is_dir() {
-                std::fs::create_dir(&parquet_dir)?
-            }
-            let mut files = vec![];
-            let mut hbuf = [0; 8];
-
-            // TODO: This is not fast as it could be in theory, maybe parallelize the for
-            for file in std::fs::read_dir(bindir)? {
-                let path = file?.path();
-
-                // Look for files ending in .bin
-                if path.is_file() && path.extension().unwrap_or(std::ffi::OsStr::new("")) == "bin" {
-                    let meta = std::fs::metadata(&path)?;
-                    // Look for files that are non-empty files that are mmultiples of 8 bytes
-                    // TODO: Should we error if we find a .bin that is empty or not a multiple of 8?
-                    if meta.len() >= 8 && meta.len() % 8 == 0 {
-                        let mut f = File::open(&path)?;
-
-                        // Parse the begining as a header to get the timestamp of the first packet
-                        // Note: We do not necessarily know that the first packet has the first
-                        //       timestamp in the file
-                        f.read_exact(&mut hbuf)?;
-                        f.rewind()?;
-                        let header = parse_header(&mut stream(&hbuf))?;
-                        files.push((path, header))
-                    }
-                }
-            }
-
-            // Find the packet with the highest timestamp
-            files.sort_by_key(|(_, h)| h.timestamp);
-            let lastheader = {
-                let lastfile = files.last().ok_or(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "No binfiles found in directory",
-                ))?;
-
-                let mut lastfile = (File::open(&lastfile.0)?, lastfile.1);
-
-                // For gen2 we know there should be a header every 102 packets or less, make room
-                // for 256 just in case
-                let mut lbuf = Vec::with_capacity(256 * 8);
-                if lastfile.0.seek(SeekFrom::End(0))? < 256 {
-                    lastfile.0.rewind()?;
-                    lastfile.0.read_to_end(&mut lbuf)?;
-                    lastfile.0.rewind()?;
-                } else {
-                    lastfile.0.seek(SeekFrom::End(-256 * 8))?;
-                    lastfile.0.read_to_end(&mut lbuf)?;
-                    lastfile.0.rewind()?;
-                }
-
-                // This is a semi recreational programming project so I reserve the right to use cursed syntax
-                let mut i = lbuf.len() - 8;
-                while match lbuf.get(i) {
-                    Some(0xff) => false,
-                    Some(_) => {
-                        i -= 8;
-                        true
-                    }
-                    None => {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "Binfile did not have a header packet before the end :( RIP",
-                        ))?;
-                        true
-                    }
-                } {}
-
-                parse_header(&mut stream(&lbuf.as_slice()[i..i + 8]))?
-            };
-
-            let mut bd = BinDirectory {
-                // See above comment
-                //
-                // This could be written more clearly imperatively but I wanted to learn iterators better, so:
-                // - We can't clone a path so we use `std::Vec::into_iter` which consumes the vector giving us an owned
-                //   file in our iterator
-                // - We use rfold to go from the end back to the begining with an accumulator that has
-                //   a vector that we want to eventually return, and a timestamp that starts with the
-                //   last timestamp of the last file and ends up being the starting timestamp of each
-                //   which we use to build ranges
-                files: files
-                    .into_iter()
-                    .rfold((vec![], lastheader), |(mut v, h), (f, fh)| {
-                        v.push((f, TimestampRange::new(fh.timestamp, h.timestamp)));
-                        (v, fh)
-                    })
-                    .0,
-                parquet_dir: (parquet_dir, Arc::new(Mutex::new(HashMap::new()))),
-                progress,
-            };
-            bd.files.reverse();
-
-            Ok(bd)
-        } else {
+        if !(bindir.is_dir() && !parquet_dir.is_file()) {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "bindir and or parquet dir is not a directory",
             ))?
         }
+        if !parquet_dir.is_dir() {
+            std::fs::create_dir(&parquet_dir)?
+        }
+        // Opening a file costs a network round trip on a mounted share, so the
+        // files are read in parallel
+        let mut paths = vec![];
+        for file in std::fs::read_dir(bindir)? {
+            let path = file?.path();
+            if path.is_file() && path.extension().unwrap_or(std::ffi::OsStr::new("")) == "bin" {
+                paths.push(path);
+            }
+        }
+        let placed = paths
+            .into_par_iter()
+            .map(|path| place_file(path, clock_offset_s))
+            .collect::<Result<Vec<_>, BinneyError>>()?;
+        let mut files = vec![];
+        let mut unplaced = vec![];
+        for (path, first, placement) in placed.into_iter().flatten() {
+            match placement {
+                Some(t) => files.push((path, t)),
+                None => unplaced.push((path, first)),
+            }
+        }
+        unplaced.sort();
+        files.sort_by_key(|(_, t)| *t);
+
+        // The last file ends at its last header that agrees with its name, a
+        // second after the window that placed it
+        let end = {
+            let (lastpath, placement) = files.last().ok_or(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "No binfiles found in directory that agree with their names ({} unplaced)",
+                    unplaced.len()
+                ),
+            ))?;
+            let stamps = end_stamps(lastpath)?;
+            match name_tick(lastpath, clock_offset_s) {
+                Some(t) => agreeing_stamp(
+                    &stamps,
+                    (
+                        t + TICKS_PER_SECOND + NAME_WINDOW_TICKS.0,
+                        t + TICKS_PER_SECOND + NAME_WINDOW_TICKS.1,
+                    ),
+                    true,
+                )
+                .unwrap_or(placement + TICKS_PER_SECOND),
+                None => *stamps.last().ok_or(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Binfile did not have a header packet before the end :( RIP",
+                ))?,
+            }
+        };
+
+        // Each file's range runs from its placement to the next file's
+        let mut bd = BinDirectory {
+            files: files
+                .into_iter()
+                .rfold((vec![], end), |(mut v, next), (f, t)| {
+                    v.push((f, TimestampRange::new(t, next)));
+                    (v, t)
+                })
+                .0,
+            parquet_dir: (parquet_dir, Arc::new(Mutex::new(HashMap::new()))),
+            progress,
+            unplaced,
+        };
+        bd.files.reverse();
+
+        Ok(bd)
+    }
+
+    /// The `.bin` files with no header that agrees with their names, each with
+    /// its first header's stamp in ticks.  They are never converted.
+    #[getter]
+    pub fn unplaced(&self) -> Vec<(PathBuf, i64)> {
+        self.unplaced.clone()
     }
 
     /// Convert all bin files in the bin directory into parquet files
@@ -1145,7 +1229,7 @@ mod cli {
                 parquet_dir,
                 overwrite,
             } => {
-                BinDirectory::new(bin_dir, parquet_dir, true)
+                BinDirectory::new(bin_dir, parquet_dir, true, 0)
                     .unwrap()
                     .convert_all(overwrite)
                     .unwrap();
@@ -1316,5 +1400,117 @@ mod tests {
         assert!(d.inside(0xf_ffff_ffff * 500 + 500));
         assert!(d.inside(0xf_ffff_ffff * 500 + 500 - 1));
         assert!(d.inside(0xf_ffff_ffff * 500 + 500 + 1));
+    }
+
+    /// A unix second in 2018, and the tick at which it begins
+    const NAME: i64 = 1545387200;
+
+    fn name_start_tick() -> i64 {
+        name_tick(std::path::Path::new(&format!("{}.bin", NAME)), 0).unwrap()
+    }
+
+    /// Write `<unix>.bin` holding one photon after each `(board, tick)` header
+    fn write_bin(dir: &std::path::Path, unix: i64, headers: &[(u8, i64)]) {
+        let mut bytes = vec![];
+        for &(board, timestamp) in headers {
+            HeaderPacket { board, frame: 0, timestamp }.serialize_into(&mut bytes);
+            DataPacket { x: 1, y: 2, timestamp: 3, phase: -1000, baseline: 0 }.serialize_into(&mut bytes);
+        }
+        std::fs::write(dir.join(format!("{}.bin", unix)), bytes).unwrap();
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("binney-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        dir
+    }
+
+    /// Placements of the files of a directory, by unix name
+    fn placements(dir: &PathBuf, clock_offset_s: i64) -> (Vec<(i64, i64, i64)>, usize) {
+        let bd = BinDirectory::new(dir.join("bin"), dir.join("parquet"), false, clock_offset_s).unwrap();
+        let ranges = bd
+            .files
+            .iter()
+            .map(|(p, r)| (p.file_stem().unwrap().to_str().unwrap().parse().unwrap(), r.start, r.stop))
+            .collect();
+        (ranges, bd.unplaced.len())
+    }
+
+    #[test]
+    fn test_name_tick() {
+        // 2018-12-21 10:13:20 UTC is 354 days, 10 h, 13 min, 20 s into 2018
+        let seconds = ((354 * 24 + 10) * 60 + 13) * 60 + 20;
+        assert_eq!(name_start_tick(), seconds * 2000);
+        assert_eq!(name_tick(std::path::Path::new("foo.bin"), 0), None);
+    }
+
+    #[test]
+    fn test_agreeing_stamp() {
+        // Majority at +0.27 s, a board one second early, one 5395 s late
+        let (t, s) = (name_start_tick(), 2000);
+        let stamps = [t + 5395 * s + 540, t - 1460, t + 540, t + 541, t + 540, t + 2540];
+        let window = (t + NAME_WINDOW_TICKS.0, t + NAME_WINDOW_TICKS.1);
+        assert_eq!(agreeing_stamp(&stamps, window, false), Some(t + 540));
+        assert_eq!(agreeing_stamp(&stamps, window, true), Some(t + 540));
+        assert_eq!(agreeing_stamp(&stamps[..1], window, false), None);
+    }
+
+    #[test]
+    fn test_placement_agrees_with_first_header_when_boards_agree() {
+        let dir = scratch_dir("clean");
+        let t = name_start_tick();
+        for i in 0..3 {
+            let s = t + i * 2000 + 540;
+            write_bin(&dir.join("bin"), NAME + i, &[(220, s), (221, s), (222, s + 1)]);
+        }
+        let (ranges, unplaced) = placements(&dir, 0);
+        assert_eq!(unplaced, 0);
+        assert_eq!(
+            ranges,
+            vec![
+                (NAME, t + 540, t + 2540),
+                (NAME + 1, t + 2540, t + 4540),
+                (NAME + 2, t + 4540, t + 4541),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_placement_ignores_a_board_whole_seconds_off() {
+        // The middle file starts with board 221, 5395 s late: its first header
+        // would file it after the last file
+        let dir = scratch_dir("offset");
+        let t = name_start_tick();
+        let late = 5395 * 2000;
+        for i in 0..3 {
+            let s = t + i * 2000 + 540;
+            write_bin(&dir.join("bin"), NAME + i, &[(221, s + late), (220, s), (222, s), (223, s)]);
+        }
+        let (ranges, unplaced) = placements(&dir, 0);
+        assert_eq!(unplaced, 0);
+        let order: Vec<i64> = ranges.iter().map(|r| r.0).collect();
+        assert_eq!(order, vec![NAME, NAME + 1, NAME + 2]);
+        assert_eq!(ranges[1], (NAME + 1, t + 2540, t + 4540));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_file_without_an_agreeing_header_is_unplaced() {
+        // The whole array 2^20 s behind the names, as on MEC 2018-06-22
+        let dir = scratch_dir("array");
+        let t = name_start_tick() - (1 << 20) * 2000;
+        write_bin(&dir.join("bin"), NAME, &[(220, t + 900), (221, t + 900)]);
+        write_bin(&dir.join("bin"), NAME + 1, &[(220, t + 2900), (221, t + 2900)]);
+        assert!(BinDirectory::new(dir.join("bin"), dir.join("parquet"), false, 0).is_err());
+        let (ranges, unplaced) = placements(&dir, -(1 << 20));
+        assert_eq!(unplaced, 0);
+        assert_eq!(ranges, vec![(NAME, t + 900, t + 2900), (NAME + 1, t + 2900, t + 2900)]);
+
+        write_bin(&dir.join("bin"), NAME + 2, &[(220, t + 4900 + 30 * 2000)]);
+        let (ranges, unplaced) = placements(&dir, -(1 << 20));
+        assert_eq!((ranges.len(), unplaced), (2, 1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
