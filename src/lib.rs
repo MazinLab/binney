@@ -845,9 +845,10 @@ pub fn to_parquet(
 /// header, as before, unless that header is `MOVE_TICKS` or more from the
 /// file's clock; then by the first header on the file's clock.  The last file
 /// ends at its last header, judged the same way against its placement.  A
-/// file named for a unix second with no group near its name is left out and
-/// listed in `unplaced`; a file not named for one is placed by its first
-/// header.
+/// file with no group near its name (the whole array's clock off its names,
+/// as in some lab recordings), and a file not named for a unix second, are
+/// placed by their first header as before; the former are listed in
+/// `unanchored`.
 ///
 /// ### Parameters
 /// `binney.BinDirectory(bindir: pathlib.Path | str, parquet_dir: pathlib.Path | str, /, *, progress: bool = False, clock_offset_s: int = 0, boards: bool = False) -> BinDirectory`
@@ -859,7 +860,9 @@ pub fn to_parquet(
 ///   seconds (-1048576 on two MEC nights of June 2018)
 /// - `boards: bool` Write a UInt8 `board` column: the readout board whose
 ///   clock stamped each photon.  A Parquet file already converted is
-///   returned as it is, column or not; convert with `overwrite` to change it.
+///   returned as it is, column or not, so keep one mode per Parquet
+///   directory; `overwrite` reconverts only files this instance has not
+///   converted.  `BinSerializer` takes the four columns without it.
 #[pyclass(frozen, subclass)]
 pub struct BinDirectory {
     files: Vec<(PathBuf, TimestampRange)>,
@@ -869,7 +872,7 @@ pub struct BinDirectory {
     ),
     progress: bool,
     boards: bool,
-    unplaced: Vec<(PathBuf, i64)>,
+    unanchored: Vec<(PathBuf, i64)>,
 }
 
 /// Readout ticks per second (gen2 header stamps are 0.5 ms ticks)
@@ -951,8 +954,8 @@ fn placing_stamp(headers: &[HeaderPacket], anchor: i64, last: bool) -> Option<i6
 }
 
 /// A `.bin` file with its first header's stamp and its placement (see
-/// `BinDirectory`), or None for anything else in the directory: not a file,
-/// empty, or not whole packets
+/// `BinDirectory`), None if no clock lies near its name, or None for anything
+/// else in the directory: not a file, empty, or not whole packets
 fn place_file(
     path: PathBuf,
     clock_offset_s: i64,
@@ -1081,14 +1084,14 @@ impl BinDirectory {
             ))?
         }
         let mut files = vec![];
-        let mut unplaced = vec![];
+        let mut unanchored = vec![];
         for (path, first, placement) in placed.into_iter().flatten() {
-            match placement {
-                Some(t) => files.push((path, t)),
-                None => unplaced.push((path, first)),
+            if placement.is_none() {
+                unanchored.push((path.clone(), first));
             }
+            files.push((path, placement.unwrap_or(first)));
         }
-        unplaced.sort();
+        unanchored.sort();
         // Files with one placement are ordered by name, not by the directory
         files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
 
@@ -1121,18 +1124,18 @@ impl BinDirectory {
             parquet_dir: (parquet_dir, Arc::new(Mutex::new(HashMap::new()))),
             progress,
             boards,
-            unplaced,
+            unanchored,
         };
         bd.files.reverse();
 
         Ok(bd)
     }
 
-    /// The `.bin` files with no header that agrees with their names, each with
-    /// its first header's stamp in ticks.  They are never converted.
+    /// The `.bin` files with no clock near the second they are named for, each
+    /// with its first header's stamp in ticks.  They are placed by that header.
     #[getter]
-    pub fn unplaced(&self) -> Vec<(PathBuf, i64)> {
-        self.unplaced.clone()
+    pub fn unanchored(&self) -> Vec<(PathBuf, i64)> {
+        self.unanchored.clone()
     }
 
     /// Convert all bin files in the bin directory into parquet files
@@ -1493,7 +1496,7 @@ mod tests {
         dir
     }
 
-    /// The files of a directory as (unix name, start, stop), and the number unplaced
+    /// The files of a directory as (unix name, start, stop), and the number unanchored
     fn placements(dir: &PathBuf, clock_offset_s: i64) -> (Vec<(i64, i64, i64)>, usize) {
         let bd = BinDirectory::new(dir.join("bin"), dir.join("parquet"), false, clock_offset_s, false).unwrap();
         let ranges = bd
@@ -1501,7 +1504,7 @@ mod tests {
             .iter()
             .map(|(p, r)| (p.file_stem().unwrap().to_str().unwrap().parse().unwrap(), r.start, r.stop))
             .collect();
-        (ranges, bd.unplaced.len())
+        (ranges, bd.unanchored.len())
     }
 
     #[test]
@@ -1565,8 +1568,8 @@ mod tests {
             let s = t + i * 2000 + 540;
             write_bin(&dir.join("bin"), NAME + i, &[(221, s + late), (220, s), (222, s), (223, s + 1)]);
         }
-        let (ranges, unplaced) = placements(&dir, 0);
-        assert_eq!(unplaced, 0);
+        let (ranges, unanchored) = placements(&dir, 0);
+        assert_eq!(unanchored, 0);
         assert_eq!(
             ranges,
             vec![
@@ -1591,16 +1594,18 @@ mod tests {
     }
 
     #[test]
-    fn test_array_offset_files_are_unplaced_until_the_offset_is_given() {
-        // The whole array 2^20 s behind the names, as on MEC 2018-06-22
+    fn test_array_offset_files_are_unanchored_until_the_offset_is_given() {
+        // The whole array 2^20 s behind the names, as on MEC 2018-06-22: placed by
+        // their first headers, as before, and listed
         let dir = scratch_dir("array");
         let t = name_start_tick() - (1 << 20) * 2000;
         write_bin(&dir.join("bin"), NAME, &[(220, t + 900), (221, t + 900)]);
         write_bin(&dir.join("bin"), NAME + 1, &[(220, t + 2900), (221, t + 2900)]);
-        assert_eq!(placements(&dir, 0), (vec![], 2));
+        let expected = vec![(NAME, t + 900, t + 2900), (NAME + 1, t + 2900, t + 2900)];
+        assert_eq!(placements(&dir, 0), (expected.clone(), 2));
         assert_eq!(
             placements(&dir, -(1 << 20)),
-            (vec![(NAME, t + 900, t + 2900), (NAME + 1, t + 2900, t + 2900)], 0)
+            (expected, 0)
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
