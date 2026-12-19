@@ -954,8 +954,8 @@ fn placing_stamp(headers: &[HeaderPacket], anchor: i64, last: bool) -> Option<i6
 }
 
 /// A `.bin` file with its first header's stamp and its placement (see
-/// `BinDirectory`), None if no clock lies near its name, or None for anything
-/// else in the directory: not a file, empty, or not whole packets
+/// `BinDirectory`; None when no clock lies near its name), or None for
+/// anything else in the directory: not a file, empty, or not whole packets
 fn place_file(
     path: PathBuf,
     clock_offset_s: i64,
