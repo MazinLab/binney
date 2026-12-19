@@ -1139,7 +1139,9 @@ impl BinDirectory {
     }
 
     /// The `.bin` files in index order: the Parquet file `convert_timerange`
-    /// names `<start>-<stop>-<i>.parquet` holds the photons of `bin_files[i]`
+    /// names `<start>-<stop>-<i>.parquet` holds the photons of `bin_files[i]`.
+    /// (`convert_all` numbers each chunk of 256 files from 0, so its `i` is not
+    /// an index into this list.)
     #[getter]
     pub fn bin_files(&self) -> Vec<PathBuf> {
         self.files.iter().map(|(p, _)| p.clone()).collect()
