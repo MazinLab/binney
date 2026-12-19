@@ -1138,6 +1138,13 @@ impl BinDirectory {
         self.unanchored.clone()
     }
 
+    /// The `.bin` files in index order: the Parquet file `convert_timerange`
+    /// names `<start>-<stop>-<i>.parquet` holds the photons of `bin_files[i]`
+    #[getter]
+    pub fn bin_files(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|(p, _)| p.clone()).collect()
+    }
+
     /// Convert all bin files in the bin directory into parquet files
     ///
     /// If `overwrite` is set this will overwrite existing parquet files
@@ -1578,6 +1585,9 @@ mod tests {
                 (NAME + 2, t + 4540, t + 4541),
             ]
         );
+        let bd = BinDirectory::new(dir.join("bin"), dir.join("parquet"), false, 0, false).unwrap();
+        let names: Vec<_> = bd.bin_files().iter().map(|p| p.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, (0..3).map(|i| format!("{}.bin", NAME + i).into()).collect::<Vec<std::ffi::OsString>>());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
